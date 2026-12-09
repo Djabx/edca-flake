@@ -3,6 +3,7 @@
   rustPlatform,
   pkg-config,
   makeWrapper,
+  writeText,
   openssl,
   speechd,
   libxkbcommon,
@@ -21,6 +22,14 @@
 let
   src = lib.cleanSource ./. ;
   src3dmigoto = ./3dmigoto/edcas-client-3dmigoto-x64.zip;
+  edcasZipHook = writeText "edcas-3dmigoto-zip-hook.rs" ''
+    if let Ok(path) = std::env::var("EDCAS_3DMIGOTO_ZIP") {
+        if !path.is_empty() {
+            let zip = fs::read(&path).map_err(|e| format!("cannot read 3DMigoto bundle from {path}: {e}"))?;
+            return Ok(Bundle { zip });
+        }
+    }
+  '';
   cargoToml = builtins.fromTOML (builtins.readFile "${src}/crates/client/Cargo.toml");
 in
 rustPlatform.buildRustPackage {
@@ -51,16 +60,14 @@ rustPlatform.buildRustPackage {
     libxi
   ];
 
+  # Make the shader mods installer take the 3DMigoto zip from EDCAS_3DMIGOTO_ZIP (the
+  # nix store copy) instead of downloading it. The hook goes right after the opening
+  # line of `download`, so it does not depend on the function's parameter list, which
+  # upstream changes now and then (it gained a `progress` callback in 0.43.3xx).
   postPatch = lib.optionalString (src3dmigoto != null) ''
-    substituteInPlace crates/client/src/shader_mods.rs \
-      --replace-fail 'pub fn download(base_url: &str) -> Result<Bundle, String> {' \
-        'pub fn download(base_url: &str) -> Result<Bundle, String> {
-    if let Ok(path) = std::env::var("EDCAS_3DMIGOTO_ZIP") {
-        if !path.is_empty() {
-            let zip = fs::read(&path).map_err(|e| format!("cannot read 3DMigoto bundle from {path}: {e}"))?;
-            return Ok(Bundle { zip });
-        }
-    }'
+    sed -i '/^pub fn download(base_url: &str.*{$/r ${edcasZipHook}' crates/client/src/shader_mods.rs
+    grep -q EDCAS_3DMIGOTO_ZIP crates/client/src/shader_mods.rs \
+      || { echo "postPatch: could not find shader_mods::download to hook, upstream changed it" >&2; exit 1; }
   ''
   # Only the game-folder paths change; the zip entry stays d3d11.dll. The tests
   # hard-code the default name, so they only run with it.
